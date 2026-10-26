@@ -46,6 +46,15 @@ within a minute. Open it and say *"what is the status of the machine?"*.
 The installer prints the steps it couldn't do for you. It is safe to run again, and it never
 overwrites a file you edited (it keeps a `.bak`).
 
+### Or in Docker
+
+```bash
+MACHINE_NAME=mybox docker compose up -d --build
+docker exec -it control-room claude      # log in once, then /exit
+```
+
+Everything runs inside one container; see [docker/README.md](docker/README.md).
+
 ### Add a project
 
 ```bash

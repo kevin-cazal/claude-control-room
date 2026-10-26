@@ -38,6 +38,15 @@ Dans l'app Claude, onglet **Code** : la control room apparaît sous le nom
 L'installeur affiche les étapes qu'il n'a pas pu faire. On peut le relancer sans risque : il
 n'écrase jamais un fichier que vous avez modifié (il garde une copie `.bak`).
 
+### Ou avec Docker
+
+```bash
+MACHINE_NAME=monpc docker compose up -d --build
+docker exec -it control-room claude      # se connecter une fois, puis /exit
+```
+
+Tout tourne dans un seul conteneur : voir [docker/README.md](docker/README.md).
+
 ### Ajouter un projet
 
 ```bash

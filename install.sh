@@ -46,7 +46,8 @@ put_once() {
 
 say "Checking what is needed"
 missing=()
-for c in tmux python3 systemctl git; do command -v "$c" >/dev/null || missing+=("$c"); done
+for c in tmux python3 git; do command -v "$c" >/dev/null || missing+=("$c"); done
+[ "$BOOT" = 1 ] && { command -v systemctl >/dev/null || missing+=(systemctl); }
 if [ ${#missing[@]} -gt 0 ]; then
   echo "Missing: ${missing[*]}. On Debian/Ubuntu: sudo apt install ${missing[*]/systemctl/systemd}" >&2; exit 1
 fi

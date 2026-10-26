@@ -1,0 +1,22 @@
+services:
+  control-room:
+    build: .
+    image: claude-control-room
+    # The hostname is the first part of every session's name in the Claude app: <hostname>-<folder>.
+    hostname: ${MACHINE_NAME:-docker}
+    container_name: control-room
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      HUB_NAME: ${HUB_NAME:-control-room}
+      # Inside a container bypassPermissions is a reasonable default: the container is the sandbox.
+      # Put "default" here to approve each command in the app instead.
+      PERMISSION_MODE: ${PERMISSION_MODE:-bypassPermissions}
+    volumes:
+      - home:/home/claude
+    # Uncomment to work on projects that live on the host instead of inside the volume:
+    # - ~/code:/home/claude/code
+
+volumes:
+  home:
