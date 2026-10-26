@@ -1,0 +1,14 @@
+[Unit]
+Description=Claude Code Remote Control sessions in tmux, one per project
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/claude-agents start
+ExecStop=%h/.local/bin/claude-agents stop
+
+[Install]
+WantedBy=default.target

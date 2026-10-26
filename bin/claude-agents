@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# claude-agents start|stop|status|restart|list|add DIR|remove DIR
+# New projects register themselves the first time you run `claude` (claude-tmux) in them.
+# Starts one `claude remote-control` tmux session per project listed in ~/.config/claude-agents/projects.txt
+set -u
+LIST="${CLAUDE_AGENTS_PROJECTS:-$HOME/.config/claude-agents/projects.txt}"
+export PATH="$HOME/.local/bin:$PATH"
+projects(){ grep -vE '^\s*(#|$)' "$LIST" | sed "s#^~#$HOME#"; }
+case "${1:-status}" in
+  start)   while read -r d; do [ -d "$d" ] && claude-tmux "$d" --detach || echo "skip (missing): $d"; done < <(projects) ;;
+  stop)    for s in $(tmux list-sessions -F '#S' 2>/dev/null | grep '^cc-'); do tmux kill-session -t "=$s" && echo "stopped $s"; done ;;
+  restart) "$0" stop; sleep 2; "$0" start ;;
+  list)    projects ;;
+  add)     d=$(realpath "${2:?dir}"); grep -qxF "$d" "$LIST" || echo "$d" >> "$LIST"; echo "registered $d" ;;
+  remove)  d=$(realpath "${2:?dir}"); sed -i "\#^\(${d}\|${d/#$HOME/\~}\)\$#d" "$LIST"; tmux kill-session -t "=cc-$(basename "$d" | sed 's/[^A-Za-z0-9_-]/_/g')" 2>/dev/null; echo "removed $d" ;;
+  status)  tmux list-sessions -F '#S  #{t:session_created}  #{pane_current_path}' 2>/dev/null | grep '^cc-' || echo "no claude sessions running"
+           echo "attach with: tmux attach -t cc-<name>   (Ctrl-b d to detach)" ;;
+  *) echo "usage: claude-agents start|stop|status|restart|list|add DIR|remove DIR"; exit 1 ;;
+esac

@@ -1,0 +1,1 @@
+- [Control room](control-room.md) — what this hub is, and that its own session must never be stopped from inside

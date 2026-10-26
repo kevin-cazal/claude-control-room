@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# claude-tmux [DIR] [--detach]
+# Works in ANY directory, new or old: the first run registers it in ~/.config/claude-agents/projects.txt.
+# Runs `claude remote-control` for DIR (default: cwd) inside a tmux session named cc-<dirname>.
+# If that session already exists, attaches to it instead of starting a second server.
+# The server is restarted automatically if it dies with an error; quitting it cleanly ends the session.
+# Settings come from ~/.config/claude-agents/config (PERMISSION_MODE, CLAUDE_BIN).
+set -u
+CONF="${CLAUDE_AGENTS_CONFIG:-$HOME/.config/claude-agents/config}"
+PERMISSION_MODE=default; CLAUDE_BIN="$HOME/.local/bin/claude"
+# shellcheck source=/dev/null
+[ -f "$CONF" ] && . "$CONF"
+DIR=$(realpath "${1:-$PWD}"); DETACH=0; [ "${2:-}" = "--detach" ] && DETACH=1
+NAME="cc-$(basename "$DIR" | sed 's/[^A-Za-z0-9_-]/_/g')"
+CLAUDE="${CLAUDE_AGENTS_CMD:-$CLAUDE_BIN remote-control --spawn=same-dir --permission-mode $PERMISSION_MODE}"
+RC_NAME="$(hostname -s)-$(basename "$DIR")"
+export PATH="$HOME/.local/bin:$PATH"
+if ! tmux has-session -t "=$NAME" 2>/dev/null; then
+  tmux new-session -d -s "$NAME" -c "$DIR" \
+    "until $CLAUDE --name '$RC_NAME'; do rc=\$?; echo; echo \"[claude-tmux] exited with \$rc — restarting in 10s (Ctrl-C to stop)\"; sleep 10 || break; done"
+  echo "started tmux session $NAME in $DIR"
+  # register the directory so the boot service brings it back after a reboot
+  LIST="${CLAUDE_AGENTS_PROJECTS:-$HOME/.config/claude-agents/projects.txt}"; mkdir -p "$(dirname "$LIST")"; touch "$LIST"
+  grep -qxF -e "$DIR" -e "${DIR/#$HOME/\~}" "$LIST" || { echo "$DIR" >> "$LIST"; echo "registered in $LIST (claude-agents remove '$DIR' to undo)"; }
+fi
+[ "$DETACH" = 1 ] && exit 0
+if [ -n "${TMUX:-}" ]; then tmux switch-client -t "=$NAME"; else exec tmux attach-session -t "=$NAME"; fi

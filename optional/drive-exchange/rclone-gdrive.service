@@ -1,0 +1,21 @@
+[Unit]
+Description=rclone mount of Google Drive folder Claude-Exchange
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStartPre=/bin/mkdir -p %h/GoogleDrive/Claude-Exchange
+ExecStart=/usr/bin/rclone mount gdrive: %h/GoogleDrive/Claude-Exchange \
+  --vfs-cache-mode writes \
+  --dir-cache-time 1m \
+  --poll-interval 30s \
+  --umask 077 \
+  --log-level NOTICE
+ExecStop=/bin/fusermount3 -uz %h/GoogleDrive/Claude-Exchange
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target
