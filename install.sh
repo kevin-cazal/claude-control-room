@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # install.sh — set up a Claude Code "control room" on this machine.
 #
-#   ./install.sh [--hub-name NAME] [--permission-mode MODE] [--no-boot]
+#   ./install.sh [--hub-name NAME] [--permission-mode MODE] [--worker] [--no-boot]
+#
+# --worker: this machine only runs project sessions; the control room (hub) lives on another
+#           machine. No hub folder, no hub memory.
 #
 # Safe to run again: it never overwrites a file you changed (it keeps a .bak copy when it
 # replaces one of its own scripts) and never touches your projects.
@@ -10,12 +13,14 @@ set -euo pipefail
 HUB_NAME=control-room
 PERMISSION_MODE=default
 BOOT=1
+WORKER=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --hub-name) HUB_NAME="$2"; shift 2 ;;
     --permission-mode) PERMISSION_MODE="$2"; shift 2 ;;
     --no-boot) BOOT=0; shift ;;
-    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    --worker) WORKER=1; shift ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -68,6 +73,8 @@ say "Writing the settings in $CONF_DIR"
 mkdir -p "$CONF_DIR"
 if [ -f "$CONF_DIR/config" ]; then
   sed -i "s/^HUB_NAME=.*/HUB_NAME=$HUB_NAME/; s/^PERMISSION_MODE=.*/PERMISSION_MODE=$PERMISSION_MODE/" "$CONF_DIR/config"
+  grep -q '^ROLE=' "$CONF_DIR/config" || echo "ROLE=$([ "$WORKER" = 1 ] && echo worker || echo hub)" >> "$CONF_DIR/config"
+  grep -q '^OTHER_HOSTS=' "$CONF_DIR/config" || echo 'OTHER_HOSTS=""' >> "$CONF_DIR/config"
   note "updated $CONF_DIR/config"
 else
   cat > "$CONF_DIR/config" <<EOF
@@ -79,6 +86,11 @@ HUB_NAME=$HUB_NAME
 # that is dedicated to Claude and holds nothing you can't lose.
 PERMISSION_MODE=$PERMISSION_MODE
 CLAUDE_BIN=\$HOME/.local/bin/claude
+# ROLE: hub (runs the control room) or worker (project sessions only).
+ROLE=$([ "$WORKER" = 1 ] && echo worker || echo hub)
+# OTHER_HOSTS: ssh targets of the other machines of this setup (space-separated, e.g. "kc@pc2"),
+# so agentctl.py can show and manage their sessions too. Each needs the kit installed.
+OTHER_HOSTS=""
 EOF
   note "created $CONF_DIR/config"
 fi
@@ -90,13 +102,17 @@ if [ ! -f "$CONF_DIR/projects.txt" ]; then
 # running `claude remote-control` for each line. Each session uses ~300 MB RAM.
 EOF
 fi
-grep -qxF -e "$HUB_DIR" -e "~/$HUB_NAME" "$CONF_DIR/projects.txt" || { echo "$HUB_DIR" >> "$CONF_DIR/projects.txt"; note "registered $HUB_DIR"; }
+if [ "$WORKER" = 1 ]; then
+  say "Worker machine: no control room here (it runs on another machine)"
+else
+  grep -qxF -e "$HUB_DIR" -e "~/$HUB_NAME" "$CONF_DIR/projects.txt" || { echo "$HUB_DIR" >> "$CONF_DIR/projects.txt"; note "registered $HUB_DIR"; }
 
-say "Creating the control room in $HUB_DIR"
-mkdir -p "$HUB_DIR/out"
-put_once "$KIT/templates/hub/CLAUDE.md" "$HUB_DIR/CLAUDE.md"
-MEM="$HOME/.claude/projects/$(printf '%s' "$HUB_DIR" | sed 's/[^A-Za-z0-9]/-/g')/memory"
-for f in "$KIT"/templates/memory/*.md; do put_once "$f" "$MEM/$(basename "$f")"; done
+  say "Creating the control room in $HUB_DIR"
+  mkdir -p "$HUB_DIR/out"
+  put_once "$KIT/templates/hub/CLAUDE.md" "$HUB_DIR/CLAUDE.md"
+  MEM="$HOME/.claude/projects/$(printf '%s' "$HUB_DIR" | sed 's/[^A-Za-z0-9]/-/g')/memory"
+  for f in "$KIT"/templates/memory/*.md; do put_once "$f" "$MEM/$(basename "$f")"; done
+fi
 
 say "Installing the agent-machine skill"
 put "$KIT/skills/agent-machine/SKILL.md" "$HOME/.claude/skills/agent-machine/SKILL.md"
@@ -118,7 +134,11 @@ fi
 
 say "Done"
 [ -f "$HOME/.claude/.credentials.json" ] || TODO+=("Log in to Claude once: run  claude  in a terminal and follow the login steps (a claude.ai Pro/Max/Team/Enterprise account).")
-TODO+=("Start everything:  claude-agents start   (or reboot). Then open the Claude app (Code tab): the hub shows up as $(hostname -s)-$HUB_NAME within a minute.")
-TODO+=("Edit $HUB_DIR/CLAUDE.md and tell Claude who you are (section 'About the owner').")
+if [ "$WORKER" = 1 ]; then
+  TODO+=("On the hub machine, add this one to OTHER_HOSTS in ~/.config/claude-agents/config (e.g. $USER@$(hostname -s)) and give the hub an ssh key to it.")
+else
+  TODO+=("Start everything:  claude-agents start   (or reboot). Then open the Claude app (Code tab): the hub shows up as $(hostname -s)-$HUB_NAME within a minute.")
+fi
+[ "$WORKER" = 1 ] || TODO+=("Edit $HUB_DIR/CLAUDE.md and tell Claude who you are (section 'About the owner').")
 TODO+=("Add a project:  claude-tmux ~/path/to/project --detach   It starts now and at every boot.")
 echo; echo "Next steps:"; i=1; for t in "${TODO[@]}"; do echo "  $i. $t"; i=$((i+1)); done

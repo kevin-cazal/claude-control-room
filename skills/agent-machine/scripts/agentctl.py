@@ -4,10 +4,12 @@
 Each project in ~/.config/claude-agents/projects.txt gets a tmux session cc-<dirname>
 running `claude remote-control` (see ~/.local/bin/claude-tmux and claude-agents).
 
-  agentctl.py status [--json]
-  agentctl.py stop NAME [NAME...] [--force]
+  agentctl.py status [--json] [--all]
+  agentctl.py stop NAME [NAME...] [--force]       (NAME@HOST acts on another machine)
   agentctl.py stop --idle HOURS [--dry-run] [--force]
   agentctl.py start NAME [NAME...] | --all
+  agentctl.py pick                                 which machine has the most room right now
+  agentctl.py place REPO_URL|FOLDER [--host H]     start a NEW project session on the best machine
 
 NAME is the project folder name (with or without the cc- prefix).
 A stopped project stays registered: `start` (or a reboot) brings it back.
@@ -42,6 +44,29 @@ def projects():
 
 def sess_name(d):
     return "cc-" + re.sub(r"[^A-Za-z0-9_-]", "_", os.path.basename(d))
+
+
+def conf(key, default=""):
+    """KEY=value from the shell-style config file written by install.sh."""
+    if os.path.exists(CONFIG):
+        for l in open(CONFIG):
+            m = re.match(r"\s*" + key + r"=['\"]?([^'\"#\n]*)['\"]?", l)
+            if m:
+                return m.group(1).strip()
+    return default
+
+
+def other_hosts():
+    return conf("OTHER_HOSTS").split()
+
+
+def remote(host, *args):
+    """Run agentctl.py on another machine of the setup, over ssh, and print its output."""
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host,
+           "python3", "-I", ".claude/skills/agent-machine/scripts/agentctl.py", *args]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    out = (r.stdout or "") + (r.stderr if r.returncode else "")
+    return out.rstrip() or f"{host}: no answer (exit {r.returncode})"
 
 
 def hub_name():
@@ -169,6 +194,8 @@ def norm(n):
 
 
 def cmd_status(a):
+    if a.all and not a.json:
+        print(f"== {os.uname().nodename.split('.')[0]} (this machine)")
     m, rows = machine(), collect()
     if a.json:
         print(json.dumps({"machine": m, "sessions": rows}, indent=1)); return
@@ -186,6 +213,10 @@ def cmd_status(a):
         else:
             print(f"{r['name']:32} {'stopped':8} {'-':>7} {'-':>4} {'-':>7}  {r['last_activity'] or '-':17} {flags}")
     print(f"total for Claude sessions: {tot} MB · {sum(r['running'] for r in rows)} running / {len(rows)} registered")
+    if a.all:
+        for h in other_hosts():
+            print(f"\n== {h}")
+            print(remote(h, "status"))
 
 
 def stop_one(r, force, dry):
@@ -202,7 +233,25 @@ def stop_one(r, force, dry):
     return f"{r['name']}: stopped (freed ~{r['rss_mb']} MB)"
 
 
+def split_remote(names):
+    """NAME@HOST entries go to that machine; the rest stay here."""
+    local, by_host = [], {}
+    for n in names:
+        if "@" in n:
+            name, host = n.rsplit("@", 1)
+            by_host.setdefault(host, []).append(name)
+        else:
+            local.append(n)
+    return local, by_host
+
+
 def cmd_stop(a):
+    a.names, by_host = split_remote(a.names)
+    for h, names in by_host.items():
+        flags = (["--force"] if a.force else []) + (["--dry-run"] if a.dry_run else [])
+        print(remote(h, "stop", *names, *flags))
+    if by_host and not a.names and a.idle is None:
+        return
     rows = {r["name"]: r for r in collect()}
     if a.idle is not None:
         targets = [r for r in rows.values() if r["running"] and r["idle_h"] >= a.idle]
@@ -216,6 +265,11 @@ def cmd_stop(a):
 
 
 def cmd_start(a):
+    a.names, by_host = split_remote(a.names)
+    for h, names in by_host.items():
+        print(remote(h, "start", *names))
+    if by_host and not a.names and not a.all:
+        return
     rows = {r["name"]: r for r in collect()}
     names = [n for n, r in rows.items() if not r["running"]] if a.all else list(map(norm, a.names))
     for n in names:
@@ -231,19 +285,83 @@ def cmd_start(a):
         print(f"{n}: started (it shows up in the Claude app as {os.uname().nodename.split('.')[0]}-{os.path.basename(r['dir'])} within a minute)")
 
 
+MIN_FREE_MB = 800      # below this, a new session would push the machine into heavy swap
+SESSION_MB = 350       # what a new session costs at start (it grows ~250 MB per conversation)
+
+
+def machine_load(host=None):
+    """(name, ram_available_mb, load_per_cpu, running_sessions) for this machine or a remote one."""
+    if host is None:
+        m, rows = machine(), collect()
+        name = os.uname().nodename.split(".")[0]
+    else:
+        out = remote(host, "status", "--json")
+        try:
+            d = json.loads(out)
+        except ValueError:
+            return None
+        m, rows, name = d["machine"], d["sessions"], host
+    load = float(m["load_1_5_15"][1]) / max(1, m["cpus"])
+    return name, m["ram_available_mb"], round(load, 2), sum(r["running"] for r in rows)
+
+
+def ranking():
+    """Every reachable machine, best first: most free RAM, then lowest load per CPU."""
+    rows = [machine_load()] + [machine_load(h) for h in other_hosts()]
+    rows = [r for r in rows if r]
+    return sorted(rows, key=lambda r: (-(r[1] - SESSION_MB), r[2]))
+
+
+def cmd_pick(a):
+    rows = ranking()
+    for name, free, load, n in rows:
+        print(f"{name:20} free {free:6d} MB · load/CPU {load:4} · {n} sessions")
+    best = rows[0]
+    if best[1] - SESSION_MB < MIN_FREE_MB:
+        print(f"no machine has room: free memory first (stop --idle 24 on {best[0]})")
+    else:
+        print(f"best: {best[0]}")
+
+
+def cmd_place(a):
+    me = os.uname().nodename.split(".")[0]
+    host = a.host or ranking()[0][0]
+    target = a.target
+    if re.match(r"^(https://|git@)", target):
+        folder = "~/Work/" + re.sub(r"\.git$", "", target.rstrip("/").split("/")[-1].split(":")[-1])
+        prep = f"[ -d {folder} ] || git clone -q {target} {folder}"
+    else:
+        folder, prep = target, f"[ -d {target} ]"
+    script = f"{prep} && ~/.local/bin/claude-tmux {folder} --detach"
+    if host == me:
+        r = subprocess.run(["bash", "-lc", script], capture_output=True, text=True)
+    else:
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, "bash", "-lc", script],
+                           capture_output=True, text=True)
+    print((r.stdout + r.stderr).strip())
+    if r.returncode == 0:
+        hostname = host.split("@")[-1].split(".")[0]
+        log(f"place {folder} on {host}")
+        print(f"placed on {host}: it shows up in the Claude app as {hostname}-{folder.rstrip('/').split('/')[-1]}")
+
+
 def main():
     p = argparse.ArgumentParser()
     sp = p.add_subparsers(dest="cmd", required=True)
     s = sp.add_parser("status"); s.add_argument("--json", action="store_true")
+    s.add_argument("--all", action="store_true", help="also the machines in OTHER_HOSTS")
     s = sp.add_parser("stop"); s.add_argument("names", nargs="*"); s.add_argument("--idle", type=float)
     s.add_argument("--dry-run", action="store_true"); s.add_argument("--force", action="store_true")
     s = sp.add_parser("start"); s.add_argument("names", nargs="*"); s.add_argument("--all", action="store_true")
+    sp.add_parser("pick")
+    s = sp.add_parser("place"); s.add_argument("target"); s.add_argument("--host")
     a = p.parse_args()
     if a.cmd == "stop" and not a.names and a.idle is None:
         sys.exit("give project names or --idle HOURS")
     if a.cmd == "start" and not a.names and not a.all:
         sys.exit("give project names or --all")
-    {"status": cmd_status, "stop": cmd_stop, "start": cmd_start}[a.cmd](a)
+    {"status": cmd_status, "stop": cmd_stop, "start": cmd_start,
+     "pick": cmd_pick, "place": cmd_place}[a.cmd](a)
 
 
 if __name__ == "__main__":

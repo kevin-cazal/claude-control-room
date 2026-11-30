@@ -17,7 +17,28 @@ python3 -I $S stop --idle 48              # stop sessions idle for 48 h or more
 python3 -I $S stop myproject otherproject # stop by name (folder name, cc- prefix optional)
 python3 -I $S start myproject             # bring one back (claude-tmux --detach)
 python3 -I $S start --all                 # bring back every registered project that's stopped
+python3 -I $S status --all                # every machine of the setup (OTHER_HOSTS in the config)
+python3 -I $S stop myproject@kc@pc2       # NAME@HOST: stop / start on another machine, over ssh
+python3 -I $S pick                        # which machine has the most room right now
+python3 -I $S place https://github.com/org/repo   # start a NEW session on the best machine
+python3 -I $S place ~/Work/repo --host kc@pc2     # …or on a machine you choose
 ```
+
+## Several machines: balancing
+
+A setup can have several machines: one runs the control room (`ROLE=hub`), the others only run project
+sessions (`ROLE=worker`, installed with `install.sh --worker`). The hub lists the others in `OTHER_HOSTS`
+(ssh targets) and reaches them over ssh.
+
+- **New sessions go where there is room**: start every new project session with `place`, not `claude-tmux`.
+  It picks the machine with the most free RAM after the new session's cost, then the lowest load per CPU,
+  clones the repo there if needed, and starts it. `pick` shows the ranking without starting anything.
+- **A running conversation never moves.** Its history and link belong to the machine that runs it, so
+  "rebalancing" means stopping idle sessions on the busiest machine (`stop --idle … ` there), never
+  restarting a project on another machine behind the user's back.
+- **One project, one machine.** Before `place`, check with `status --all` that the project isn't already
+  registered on another machine; two sessions on two clones of the same repo step on each other's branches.
+- When every machine is under ~800 MB free after the new session, say so and propose what to stop first.
 
 ## How to report
 
@@ -39,6 +60,8 @@ If the user wants idle sessions closed automatically, the clean way is a systemd
 
 ## Other quick checks
 
-- What eats RAM outside Claude: `ps -eo rss,comm --sort=-rss | head`.
+- What eats RAM outside Claude: `ps -eo rss,comm --sort=-rss | head`. Test stacks started by sessions (docker
+  compose projects, k3d clusters) are often the biggest: `docker stats --no-stream`. Check that nothing public
+  (an ngrok tunnel, a port forwarded) points at a stack before stopping it.
 - Swap is normal once RAM is tight. High swap with low "available" RAM means it's time to stop idle sessions.
 - Load: a load above the number of CPUs, sustained, means the machine is saturated.
