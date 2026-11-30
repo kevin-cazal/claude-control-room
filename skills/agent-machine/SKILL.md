@@ -38,8 +38,15 @@ sessions (`ROLE=worker`, installed with `install.sh --worker`). The hub lists th
   path. Only when the user asks, and never a busy session without `--force`. Whether the same conversation
   link reconnects on the new machine depends on Claude's remote-control; if it doesn't, the user opens a new
   conversation there and the history files are on disk. The source folder is kept until the user confirms.
-- **Rebalancing** a loaded machine: first stop its idle sessions (`stop --idle …` there), then propose a
-  `move` of the heaviest idle project to the machine `pick` ranks first.
+- **The rule (`rebalance`)**: old tasks and closed sessions live on the **weakest** machine, current work runs on
+  the **most capable** one ("capable" = total RAM + CPUs, not current load). Old = stopped, or idle for
+  `--idle-hours` (48 by default); they are moved to the weakest machine **parked**: folder and history copied,
+  registered there, not started, not started at boot either. Current = activity in the last 2 hours on the weakest
+  machine; they are moved to the most capable one and started. `rebalance` is a dry run; `--apply` does it, and
+  skips busy sessions unless `--force`. Show the plan to the user before `--apply`.
+- **Parking**: `park NAME` stops a session and keeps it from starting at boot (listed in
+  `~/.config/claude-agents/parked.txt`); `start NAME` un-parks it. `place` sends new work to the most capable
+  machine that still has room.
 - **One project, one machine.** Before `place`, check with `status --all` that the project isn't already
   registered on another machine; two sessions on two clones of the same repo step on each other's branches.
 - When every machine is under ~800 MB free after the new session, say so and propose what to stop first.

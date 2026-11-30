@@ -9,7 +9,10 @@ running `claude remote-control` (see ~/.local/bin/claude-tmux and claude-agents)
   agentctl.py stop --idle HOURS [--dry-run] [--force]
   agentctl.py start NAME [NAME...] | --all
   agentctl.py pick                                 which machine has the most room right now
-  agentctl.py move NAME --to HOST [--force]        move a project session to another machine (same paths)
+  agentctl.py move NAME --to HOST [--park] [--force]  move a project to another machine (same paths)
+  agentctl.py park NAME [NAME...]                  stop it AND keep it from starting at boot (start un-parks)
+  agentctl.py rebalance [--idle-hours 48] [--apply]   old work to the weakest machine, current work to the
+                                                   most capable one (dry run unless --apply)
   agentctl.py place REPO_URL|FOLDER [--host H]     start a NEW project session on the best machine
 
 NAME is the project folder name (with or without the cc- prefix).
@@ -26,6 +29,7 @@ LIST = os.environ.get("CLAUDE_AGENTS_PROJECTS", f"{HOME}/.config/claude-agents/p
 PROTECT_FILE = f"{HOME}/.config/claude-agents/protected.txt"
 CONFIG = os.environ.get("CLAUDE_AGENTS_CONFIG", f"{HOME}/.config/claude-agents/config")
 LOG = f"{HOME}/.local/state/agentctl.log"
+PARKED = os.environ.get("CLAUDE_AGENTS_PARKED", f"{HOME}/.config/claude-agents/parked.txt")
 BUSY_MINUTES = 30
 
 
@@ -156,13 +160,13 @@ def machine():
 
 
 def collect():
-    K, run, now, prot = children_map(), running(), time.time(), protected()
+    K, run, now, prot, pk = children_map(), running(), time.time(), protected(), parked()
     tick = os.sysconf("SC_CLK_TCK")
     rows = []
     for d in projects():
         name = sess_name(d)[3:]
         row = {"name": name, "dir": d, "exists": os.path.isdir(d), "running": False,
-               "protected": name in prot}
+               "protected": name in prot, "parked": d in pk}
         last = last_activity(d)
         row["last_activity"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else None
         if sess_name(d) in run:
@@ -182,6 +186,21 @@ def collect():
                        conversations=convs, busy=(now - last) < BUSY_MINUTES * 60)
         rows.append(row)
     return rows
+
+
+def parked():
+    if not os.path.exists(PARKED):
+        return set()
+    return {os.path.realpath(l.strip().replace("~", HOME, 1)) for l in open(PARKED) if l.strip() and not l.startswith("#")}
+
+
+def set_parked(d, on):
+    cur = parked()
+    cur = (cur | {d}) if on else (cur - {d})
+    os.makedirs(os.path.dirname(PARKED), exist_ok=True)
+    with open(PARKED, "w") as f:
+        f.write("# parked projects: registered here, not started at boot (agentctl park / start)\n")
+        f.writelines(x + "\n" for x in sorted(cur))
 
 
 def log(msg):
@@ -206,7 +225,7 @@ def cmd_status(a):
     tot = 0
     print(f"{'project':32} {'state':8} {'RAM MB':>7} {'conv':>4} {'idle h':>7}  last activity     flags")
     for r in sorted(rows, key=lambda r: (not r["running"], -(r.get("rss_mb") or 0))):
-        flags = ",".join(f for f, on in (("protected", r["protected"]), ("busy", r.get("busy")),
+        flags = ",".join(f for f, on in (("protected", r["protected"]), ("busy", r.get("busy")), ("parked", r.get("parked")),
                                           ("missing-dir", not r["exists"])) if on)
         if r["running"]:
             tot += r["rss_mb"]
@@ -281,6 +300,7 @@ def cmd_start(a):
             print(f"{n}: already running"); continue
         if not r["exists"]:
             print(f"{n}: folder {r['dir']} is missing, skipped"); continue
+        set_parked(r["dir"], False)
         subprocess.run([f"{HOME}/.local/bin/claude-tmux", r["dir"], "--detach"], capture_output=True)
         log(f"start {n}")
         print(f"{n}: started (it shows up in the Claude app as {os.uname().nodename.split('.')[0]}-{os.path.basename(r['dir'])} within a minute)")
@@ -288,6 +308,23 @@ def cmd_start(a):
 
 MIN_FREE_MB = 800      # below this, a new session would push the machine into heavy swap
 SESSION_MB = 350       # what a new session costs at start (it grows ~250 MB per conversation)
+
+
+def capability(m):
+    """How capable a machine is, from its hardware only (not its current load)."""
+    return m["ram_total_mb"] + 2000 * m["cpus"]
+
+
+def machines():
+    """[(host_or_None, name, machine_dict, rows)] for this machine and every reachable OTHER_HOSTS entry."""
+    out = [(None, os.uname().nodename.split(".")[0], machine(), collect())]
+    for h in other_hosts():
+        try:
+            d = json.loads(remote(h, "status", "--json"))
+            out.append((h, h, d["machine"], d["sessions"]))
+        except ValueError:
+            print(f"{h}: unreachable, left out")
+    return out
 
 
 def machine_load(host=None):
@@ -307,10 +344,18 @@ def machine_load(host=None):
 
 
 def ranking():
-    """Every reachable machine, best first: most free RAM, then lowest load per CPU."""
-    rows = [machine_load()] + [machine_load(h) for h in other_hosts()]
-    rows = [r for r in rows if r]
-    return sorted(rows, key=lambda r: (-(r[1] - SESSION_MB), r[2]))
+    """Machines for CURRENT work, best first: the most capable machine that still has room after a new
+    session, then the others by capability. A machine without room goes last."""
+    ms = machines()
+    def key(x):
+        host, name, m, rows = x
+        room = m["ram_available_mb"] - SESSION_MB >= MIN_FREE_MB
+        return (not room, -capability(m), -m["ram_available_mb"])
+    out = []
+    for host, name, m, rows in sorted(ms, key=key):
+        load = float(m["load_1_5_15"][1]) / max(1, m["cpus"])
+        out.append((host or name, m["ram_available_mb"], round(load, 2), sum(r["running"] for r in rows)))
+    return out
 
 
 def cmd_pick(a):
@@ -373,7 +418,9 @@ def cmd_move(a):
         if subprocess.run(cmd).returncode != 0:
             print(f"copy failed at: {' '.join(cmd)}; the project is still registered here, nothing removed")
             return
-    out = subprocess.run(ssh + ["bash", "-lc", f"~/.local/bin/claude-agents add {d} >/dev/null && ~/.local/bin/claude-tmux {d} --detach"],
+    then = (f"python3 -I ~/.claude/skills/agent-machine/scripts/agentctl.py park {r['name']}" if a.park
+            else f"~/.local/bin/claude-tmux {d} --detach")
+    out = subprocess.run(ssh + ["bash", "-lc", f"~/.local/bin/claude-agents add {d} >/dev/null && {then}"],
                          capture_output=True, text=True)
     print(out.stdout.strip() or out.stderr.strip())
     if out.returncode != 0:
@@ -382,8 +429,63 @@ def cmd_move(a):
     subprocess.run([f"{HOME}/.local/bin/claude-agents", "remove", d], capture_output=True)
     log(f"move {r['name']} -> {host}")
     hostname = host.split("@")[-1].split(".")[0]
-    print(f"moved: {r['name']} now runs on {host} (app name {hostname}-{os.path.basename(d)}). "
+    state = "is parked on" if a.park else "now runs on"
+    print(f"moved: {r['name']} {state} {host} (app name {hostname}-{os.path.basename(d)}). "
           f"Its folder here is kept as a copy; delete it once the move is confirmed.")
+
+
+def cmd_park(a):
+    rows = {r["name"]: r for r in collect()}
+    for n in map(norm, a.names):
+        r = rows.get(n)
+        if not r:
+            print(f"{n}: not a registered project"); continue
+        if r["protected"]:
+            print(f"{n}: protected, not parked"); continue
+        if r["running"]:
+            print(stop_one(r, a.force, False))
+            if r.get("busy") and not a.force:
+                continue
+        set_parked(r["dir"], True)
+        log(f"park {n}")
+        print(f"{n}: parked (registered here, not started at boot; 'start {n}' brings it back)")
+
+
+def cmd_rebalance(a):
+    """Kevin's rule: old tasks and closed sessions live on the weakest machine; current work runs on the most
+    capable one. Old = idle for idle_hours or more, or stopped. Current = activity in the last 2 hours."""
+    ms = machines()
+    if len(ms) < 2:
+        print("only one machine reachable: nothing to balance (set OTHER_HOSTS in the config)"); return
+    ms.sort(key=lambda x: capability(x[2]))
+    weak, strong = ms[0], ms[-1]
+    me = os.uname().nodename.split(".")[0]
+    plan = []
+    for host, name, m, rows in ms[1:]:
+        for r in rows:
+            if r["protected"]:
+                continue
+            old = (not r["running"]) or r.get("idle_h", 0) >= a.idle_hours
+            if old:
+                plan.append(("park on weak", name, host, r, weak))
+    for r in weak[3]:
+        if r["running"] and not r["protected"] and r.get("idle_h", 99) < 2:
+            plan.append(("run on strong", weak[1], weak[0], r, strong))
+    if not plan:
+        print(f"balanced: old work is on {weak[1]}, current work on {strong[1]}"); return
+    for what, src, host, r, dst in plan:
+        note = " (busy right now: will wait unless --force)" if r.get("busy") else ""
+        print(f"{what:14} {r['name']:30} {src} -> {dst[1]}{note}")
+    if not a.apply:
+        print("dry run: add --apply to do it"); return
+    for what, src, host, r, dst in plan:
+        if r.get("busy") and not a.force:
+            continue
+        args = ["move", r["name"], "--to", dst[0] or me] + (["--park"] if what.startswith("park") else [])
+        if host is None:
+            print(subprocess.run([sys.executable, "-I", os.path.abspath(__file__), *args], capture_output=True, text=True).stdout.strip())
+        else:
+            print(remote(host, *args))
 
 
 def main():
@@ -396,7 +498,10 @@ def main():
     s = sp.add_parser("start"); s.add_argument("names", nargs="*"); s.add_argument("--all", action="store_true")
     sp.add_parser("pick")
     s = sp.add_parser("move"); s.add_argument("name"); s.add_argument("--to", required=True)
-    s.add_argument("--force", action="store_true")
+    s.add_argument("--force", action="store_true"); s.add_argument("--park", action="store_true")
+    s = sp.add_parser("park"); s.add_argument("names", nargs="+"); s.add_argument("--force", action="store_true")
+    s = sp.add_parser("rebalance"); s.add_argument("--idle-hours", type=float, default=48)
+    s.add_argument("--apply", action="store_true"); s.add_argument("--force", action="store_true")
     s = sp.add_parser("place"); s.add_argument("target"); s.add_argument("--host")
     a = p.parse_args()
     if a.cmd == "stop" and not a.names and a.idle is None:
@@ -404,7 +509,8 @@ def main():
     if a.cmd == "start" and not a.names and not a.all:
         sys.exit("give project names or --all")
     {"status": cmd_status, "stop": cmd_stop, "start": cmd_start,
-     "pick": cmd_pick, "place": cmd_place, "move": cmd_move}[a.cmd](a)
+     "pick": cmd_pick, "place": cmd_place, "move": cmd_move,
+     "park": cmd_park, "rebalance": cmd_rebalance}[a.cmd](a)
 
 
 if __name__ == "__main__":

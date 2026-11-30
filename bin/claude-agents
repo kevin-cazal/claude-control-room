@@ -5,9 +5,12 @@
 set -u
 LIST="${CLAUDE_AGENTS_PROJECTS:-$HOME/.config/claude-agents/projects.txt}"
 export PATH="$HOME/.local/bin:$PATH"
+PARKED="${CLAUDE_AGENTS_PARKED:-$HOME/.config/claude-agents/parked.txt}"
 projects(){ grep -vE '^\s*(#|$)' "$LIST" | sed "s#^~#$HOME#"; }
+# parked projects stay registered (their folder and history are here) but are not started at boot
+active(){ if [ -f "$PARKED" ]; then projects | grep -vxF -f <(sed "s#^~#$HOME#" "$PARKED"); else projects; fi; }
 case "${1:-status}" in
-  start)   while read -r d; do [ -d "$d" ] && claude-tmux "$d" --detach || echo "skip (missing): $d"; done < <(projects) ;;
+  start)   while read -r d; do [ -d "$d" ] && claude-tmux "$d" --detach || echo "skip (missing): $d"; done < <(active) ;;
   stop)    for s in $(tmux list-sessions -F '#S' 2>/dev/null | grep '^cc-'); do tmux kill-session -t "=$s" && echo "stopped $s"; done ;;
   restart) "$0" stop; sleep 2; "$0" start ;;
   list)    projects ;;
