@@ -9,6 +9,7 @@ running `claude remote-control` (see ~/.local/bin/claude-tmux and claude-agents)
   agentctl.py stop --idle HOURS [--dry-run] [--force]
   agentctl.py start NAME [NAME...] | --all
   agentctl.py pick                                 which machine has the most room right now
+  agentctl.py move NAME --to HOST [--force]        move a project session to another machine (same paths)
   agentctl.py place REPO_URL|FOLDER [--host H]     start a NEW project session on the best machine
 
 NAME is the project folder name (with or without the cc- prefix).
@@ -345,6 +346,46 @@ def cmd_place(a):
         print(f"placed on {host}: it shows up in the Claude app as {hostname}-{folder.rstrip('/').split('/')[-1]}")
 
 
+def cmd_move(a):
+    """Stop the session here, copy its folder (uncommitted work included) and its Claude history to HOST
+    at the same path, unregister it here, register and start it there. Both machines must use the same
+    user and home path, so the history folder name (the encoded path) stays valid."""
+    rows = {r["name"]: r for r in collect()}
+    r = rows.get(norm(a.name))
+    if not r:
+        sys.exit(f"{a.name}: not a registered project on this machine")
+    if r["protected"]:
+        sys.exit(f"{r['name']}: protected (the hub), not moved")
+    if r.get("busy") and not a.force:
+        sys.exit(f"{r['name']}: busy (activity < {BUSY_MINUTES} min); use --force only if nobody is using it")
+    d, host = r["dir"], a.to
+    hist = f"{HOME}/.claude/projects/" + re.sub(r"[^A-Za-z0-9]", "-", d)
+    ssh = ["ssh", "-o", "BatchMode=yes", host]
+    if subprocess.run(ssh + ["test", "-e", d], capture_output=True).returncode == 0 and not a.force:
+        sys.exit(f"{host} already has {d}; not overwriting it (use --force to merge into it)")
+    if r["running"]:
+        subprocess.run(["tmux", "kill-session", "-t", "=cc-" + r["name"]])
+    steps = [ssh + ["mkdir", "-p", os.path.dirname(d), os.path.dirname(hist)],
+             ["rsync", "-a", d + "/", f"{host}:{d}/"]]
+    if os.path.isdir(hist):
+        steps.append(["rsync", "-a", hist + "/", f"{host}:{hist}/"])
+    for cmd in steps:
+        if subprocess.run(cmd).returncode != 0:
+            print(f"copy failed at: {' '.join(cmd)}; the project is still registered here, nothing removed")
+            return
+    out = subprocess.run(ssh + ["bash", "-lc", f"~/.local/bin/claude-agents add {d} >/dev/null && ~/.local/bin/claude-tmux {d} --detach"],
+                         capture_output=True, text=True)
+    print(out.stdout.strip() or out.stderr.strip())
+    if out.returncode != 0:
+        print("could not start it there; it stays registered here (stopped). Start it again with: start " + r["name"])
+        return
+    subprocess.run([f"{HOME}/.local/bin/claude-agents", "remove", d], capture_output=True)
+    log(f"move {r['name']} -> {host}")
+    hostname = host.split("@")[-1].split(".")[0]
+    print(f"moved: {r['name']} now runs on {host} (app name {hostname}-{os.path.basename(d)}). "
+          f"Its folder here is kept as a copy; delete it once the move is confirmed.")
+
+
 def main():
     p = argparse.ArgumentParser()
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -354,6 +395,8 @@ def main():
     s.add_argument("--dry-run", action="store_true"); s.add_argument("--force", action="store_true")
     s = sp.add_parser("start"); s.add_argument("names", nargs="*"); s.add_argument("--all", action="store_true")
     sp.add_parser("pick")
+    s = sp.add_parser("move"); s.add_argument("name"); s.add_argument("--to", required=True)
+    s.add_argument("--force", action="store_true")
     s = sp.add_parser("place"); s.add_argument("target"); s.add_argument("--host")
     a = p.parse_args()
     if a.cmd == "stop" and not a.names and a.idle is None:
@@ -361,7 +404,7 @@ def main():
     if a.cmd == "start" and not a.names and not a.all:
         sys.exit("give project names or --all")
     {"status": cmd_status, "stop": cmd_stop, "start": cmd_start,
-     "pick": cmd_pick, "place": cmd_place}[a.cmd](a)
+     "pick": cmd_pick, "place": cmd_place, "move": cmd_move}[a.cmd](a)
 
 
 if __name__ == "__main__":

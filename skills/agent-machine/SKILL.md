@@ -33,9 +33,13 @@ sessions (`ROLE=worker`, installed with `install.sh --worker`). The hub lists th
 - **New sessions go where there is room**: start every new project session with `place`, not `claude-tmux`.
   It picks the machine with the most free RAM after the new session's cost, then the lowest load per CPU,
   clones the repo there if needed, and starts it. `pick` shows the ranking without starting anything.
-- **A running conversation never moves.** Its history and link belong to the machine that runs it, so
-  "rebalancing" means stopping idle sessions on the busiest machine (`stop --idle … ` there), never
-  restarting a project on another machine behind the user's back.
+- **Moving a project**: `move NAME --to HOST` stops it, copies its folder (uncommitted work included) and its
+  Claude history to the same path on HOST, and starts it there. Both machines must use the same user and home
+  path. Only when the user asks, and never a busy session without `--force`. Whether the same conversation
+  link reconnects on the new machine depends on Claude's remote-control; if it doesn't, the user opens a new
+  conversation there and the history files are on disk. The source folder is kept until the user confirms.
+- **Rebalancing** a loaded machine: first stop its idle sessions (`stop --idle …` there), then propose a
+  `move` of the heaviest idle project to the machine `pick` ranks first.
 - **One project, one machine.** Before `place`, check with `status --all` that the project isn't already
   registered on another machine; two sessions on two clones of the same repo step on each other's branches.
 - When every machine is under ~800 MB free after the new session, say so and propose what to stop first.
